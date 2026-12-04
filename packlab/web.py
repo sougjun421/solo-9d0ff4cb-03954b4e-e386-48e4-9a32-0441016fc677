@@ -68,6 +68,10 @@ def create_app() -> Flask:
                     "text": config.OVERCAP_TEXT,
                     **config.OVERCAP_CONFIG,
                 },
+                "long_sample": {
+                    "text": config.LONG_CROSS_BLOCK_TEXT,
+                    **config.LONG_CROSS_BLOCK_CONFIG,
+                },
             }
         ), 200
 
@@ -87,18 +91,17 @@ def create_app() -> Flask:
             outcome = run_experiment(docs, cfg)
             return jsonify(outcome_to_dict(outcome)), 200
         except LabError as exc:
-            # 可预期的用户输入 / 组批错误：400 + 可直接展示的中文提示。
+            # 可预期的用户输入 / 组批 / 暂存 / 实算上限错误：400 + 可直接展示的中文提示。
             logger.info("预期内输入错误: %s", exc)
-            return (
-                jsonify(
-                    {
-                        "ok": False,
-                        "error": str(exc),
-                        "error_type": getattr(exc, "error_type", "lab_error"),
-                    }
-                ),
-                400,
-            )
+            body = {
+                "ok": False,
+                "error": str(exc),
+                "error_type": getattr(exc, "error_type", "lab_error"),
+            }
+            details = getattr(exc, "details", None)
+            if details:
+                body.update(details)
+            return jsonify(body), 400
         except Exception as exc:  # noqa: BLE001 - 页面需要把任何后端异常转成 JSON
             logger.exception("实验运行失败")
             return (

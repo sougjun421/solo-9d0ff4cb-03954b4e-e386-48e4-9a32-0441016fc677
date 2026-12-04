@@ -51,11 +51,20 @@
           <label for="seedInput">初始权重随机种子（三种跑法共用同一初始权重）</label>
           <input id="seedInput" type="number" min="0" max="2147483647" step="1" value="20261204" />
         </div>
+        <div class="field">
+          <label for="scratchInput">训练暂存上限 <code>scratch</code>（同时存放的分数 + 权重元素数）</label>
+          <input id="scratchInput" type="number" min="4" max="50000000" step="1" value="32768" />
+        </div>
+        <div class="field">
+          <label for="qkBudgetInput">QK 实算总上限 <code>budget</code>（含重算；超出即停止训练）</label>
+          <input id="qkBudgetInput" type="number" min="1000" max="2000000000" step="1" value="8000000" />
+        </div>
         <div class="button-row">
           <button id="runBtn" class="btn btn-primary" type="button">▶ 运行对照实验</button>
         </div>
         <div class="button-row button-row-secondary">
           <button id="sampleBtn" class="btn btn-ghost" type="button">填入混合长短示例</button>
+          <button id="longBtn" class="btn btn-ghost" type="button">填入长篇跨块示例</button>
           <button id="overcapBtn" class="btn btn-ghost" type="button">填入单篇超限示例</button>
           <button id="clearBtn" class="btn btn-ghost" type="button">清空</button>
         </div>
@@ -73,6 +82,8 @@
       <div class="stat-card"><div class="stat-label">序列篇数</div><div class="stat-value" id="statDocs">–</div></div>
       <div class="stat-card"><div class="stat-label">实际参与预测的词元</div><div class="stat-value" id="statPred">–</div></div>
       <div class="stat-card"><div class="stat-label">拼接微批行数（尾批长度）</div><div class="stat-value"><span id="statRows">–</span><span class="stat-sub" id="statTail"></span></div></div>
+      <div class="stat-card"><div class="stat-label">QK 实算总量（含重算）/ 上限</div><div class="stat-value" id="statCompute">–</div><div class="stat-sub" id="statComputeBadge"></div></div>
+      <div class="stat-card"><div class="stat-label">实际暂存峰值（分数 + 权重）<br/>拼接组批</div><div class="stat-value" id="statScratch">–</div><div class="stat-sub" id="statScratchBadge"></div></div>
       <div class="stat-card stat-card-highlight">
         <div class="stat-label">更新后参数最大绝对差<br/>拼接 vs 逐篇参照</div>
         <div class="stat-value" id="statDiff">–</div>
@@ -88,8 +99,11 @@
     <section class="card">
       <h2>3. 两种（+补齐基线）跑法各算了多少个注意力分数</h2>
       <p class="hint">
-        口径：<b>实算 QK 分数元素</b> = NumPy 中 <code>Q @ Kᵀ</code> 实际产出的标量数（稠密矩阵大小，
-        因果上三角 / 跨篇块先算后掩码）；<b>掩码后保留</b> = softmax 真正加权的 (query, key) 对数。
+        口径：<b>QK 实算元素</b> = 分块训练中 <code>Q @ Kᵀ</code> 实际产出的标量数。
+        每行注意力分两遍：pass 1 求 softmax 归一化常数，pass 2 <b>重算</b>同一批
+        分数以得到注意力权重；<b>两遍都计入</b>实算量。分块由“暂存上限”决定，
+        所以这列数值会随暂存上限变化；<b>掩码后保留</b> = softmax 真正加权的
+        (query, key) 对数。
       </p>
       <div class="bar-chart" id="scoreBars"></div>
       <div class="table-wrap">
@@ -98,10 +112,11 @@
             <tr>
               <th>跑法</th>
               <th>微批 / 行结构</th>
-              <th>实算 QK 分数元素</th>
+              <th>分块形状</th>
+              <th>QK 实算元素（首遍 + 重算）</th>
               <th>掩码后保留分数对</th>
-              <th>被掩码元素</th>
-              <th>相对“补齐到上限”</th>
+              <th>被掩码元素（首遍）</th>
+              <th>相对“补齐到上限”首遍</th>
             </tr>
           </thead>
           <tbody id="scoreTbody"></tbody>
@@ -110,7 +125,22 @@
     </section>
 
     <section class="card">
-      <h2>4. 单步更新一致性核对（同一初始权重 · 整组只更新一次）</h2>
+      <h2>4. 更新后的词元预测层（唯一被训练的参数）</h2>
+      <p class="hint">
+        三套更新后参数都来自同一初始权重、同一学习率、整组只做一次 SGD。
+        “拼接组批”这一列即本次训练成功产出的预测层；逐篇/补齐仅供对照。
+      </p>
+      <div id="headSummary" class="arch-grid"></div>
+      <div class="table-wrap">
+        <table class="data-table" id="headTable">
+          <thead><tr id="headThead"></tr></thead>
+          <tbody id="headTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. 单步更新一致性核对（同一初始权重 · 整组只更新一次）</h2>
       <div class="table-wrap">
         <table class="data-table" id="equivTable">
           <thead>
@@ -132,7 +162,7 @@
     </section>
 
     <section class="card">
-      <h2>5. 拼接边界自测结果</h2>
+      <h2>6. 拼接边界自测结果</h2>
       <div id="boundaryBox"></div>
     </section>
   </section>

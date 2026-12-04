@@ -29,6 +29,8 @@ def main() -> int:
         d_model=config.DEFAULT_D_MODEL,
         lr=config.DEFAULT_LR,
         seed=config.DEFAULT_SEED,
+        scratch_budget=config.DEFAULT_SCRATCH_BUDGET,
+        qk_budget=config.DEFAULT_QK_BUDGET,
     )
     docs = parse_text_sequences(config.SAMPLE_TEXT, cfg.vocab_size)
     outcome = run_experiment(docs, cfg)
@@ -47,16 +49,27 @@ def main() -> int:
         print(f"  微批 {row['row_index'] + 1}: 行长度 {row['length']}/{cfg.cap} "
               f"利用率 {row['utilization'] * 100:.0f}% -> {segs}{tail}")
 
-    print("\n注意力分数计数:")
-    print(f"  {'跑法':<18}{'实算QK元素':>14}{'保留分数对':>14}{'被掩码':>12}")
+    print("\n注意力分数计数（分块两遍，重算也计入）:")
+    print(f"  {'跑法':<18}{'分块':>8}{'首遍':>10}{'重算':>10}{'实算合计':>12}"
+          f"{'保留':>10}{'被掩码':>10}")
     for key in ("padded", "packed", "per_doc"):
         c = data["comparison"]["score_counts"][key]
+        sc = data["methods"][key]["scratch"]
         label = data["methods"][key]["label"]
-        print(f"  {label:<18}{c['computed_qk_entries']:>14,}"
-              f"{c['surviving_pairs']:>14,}{c['masked_entries']:>12,}")
-    saved = data["comparison"]["packed_vs_padded_raw_saved"]
-    print(f"\n拼接相对补齐: 少实算 {saved['absolute_entries']:,} 个 QK 元素 "
+        blk = f"{sc['block_rows']}x{sc['block_cols']}"
+        print(f"  {label:<18}{blk:>8}{c['first_pass_entries']:>10,}"
+              f"{c['recompute_entries']:>10,}{c['computed_qk_entries']:>12,}"
+              f"{c['surviving_pairs']:>10,}{c['masked_entries']:>10,}")
+    print(f"  暂存上限 {data['scratch']['budget_elements']:,} 元素；"
+          f"实际峰值 拼接={data['scratch']['per_method_peak']['packed']:,}，"
+          f"逐篇={data['scratch']['per_method_peak']['per_doc']:,}，"
+          f"补齐={data['scratch']['per_method_peak']['padded']:,}")
+    saved = data["comparison"]["packed_vs_padded_first_pass_saved"]
+    print(f"\n拼接相对补齐（首遍口径）: 少算 {saved['absolute_entries']:,} 个 QK 元素 "
           f"({saved['percent']:.2f}%)")
+    comp = data["compute"]
+    print(f"本次训练 QK 实算合计 {comp['total_computed_entries']:,} / 上限 "
+          f"{comp['qk_budget_entries']:,}（重算计入: {comp['recompute_included']}）")
 
     pk = data["comparison"]["packed_vs_per_doc"]
     pad = data["comparison"]["padded_vs_per_doc"]

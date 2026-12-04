@@ -167,6 +167,9 @@ textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(53, 86
 }
 .alert-error { background: var(--red-soft); border-color: #f3b4ae; color: var(--red); }
 .alert-info { background: var(--primary-soft); border-color: #c6d0f5; color: var(--primary-dark); }
+.alert-limit { background: var(--amber-soft); border-color: #ecd29a; color: var(--amber); }
+.alert-extra { margin-top: 8px; font-size: 13px; font-weight: 400; color: #5c4a12; }
+.alert-extra div { margin-top: 2px; }
 
 .verdict {
   border-radius: var(--radius);
@@ -184,7 +187,7 @@ textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(53, 86
 .verdict .verdict-detail { font-weight: 400; font-size: 13.5px; opacity: 0.9; }
 
 /* ---------- stat cards ---------- */
-.stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+.stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 @media (max-width: 900px) { .stat-grid { grid-template-columns: repeat(2, 1fr); } }
 .stat-card {
   background: var(--card);
@@ -207,7 +210,8 @@ textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(53, 86
 }
 .pill-pass { background: var(--green-soft); color: var(--green); }
 .pill-fail { background: var(--red-soft); color: var(--red); }
-.pill-warn { background: var(--amber-soft); color: var(--amber); }
+.pill-warn { background: var(--amber-soft); color: var(--amber); padding: 2px 9px; }
+.pill-neutral { background: #eef1f8; color: #47527a; border: 1px solid var(--line); }
 
 /* ---------- packing plan ---------- */
 .plan-wrap { display: flex; flex-direction: column; gap: 16px; }
@@ -277,6 +281,8 @@ textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(53, 86
 .good { color: var(--green); font-weight: 700; }
 .bad { color: var(--red); font-weight: 700; }
 .muted-cell { color: var(--ink-soft); }
+.mono-cell { font-size: 11.5px; padding: 4px 7px; }
+.row-head { font-family: var(--mono); font-size: 12px; background: #f5f7fd; text-align: left; position: sticky; left: 0; }
 
 /* ---------- bar chart ---------- */
 .bar-chart { display: flex; flex-direction: column; gap: 10px; margin: 16px 0 4px; }

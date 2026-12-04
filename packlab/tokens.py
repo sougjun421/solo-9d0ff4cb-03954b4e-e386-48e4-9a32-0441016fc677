@@ -17,9 +17,17 @@ _INTEGER_RE = re.compile(r"[+-]?\d+")
 
 
 class LabError(ValueError):
-    """面向网页的可展示错误（消息可直接给用户看）。"""
+    """面向网页的可展示错误（消息可直接给用户看）。
+
+    ``details`` 是可选的机器可读附加信息（如已实算的元素数、上限），API 会把它
+    原样合并进错误 JSON，前端据此展示“超限”细节。
+    """
 
     error_type = "lab_error"
+
+    def __init__(self, message: str, **details) -> None:
+        super().__init__(message)
+        self.details = details
 
 
 class TokenParseError(LabError):
@@ -30,19 +38,39 @@ class PackingError(LabError):
     error_type = "packing"
 
 
+class ScratchLimitError(LabError):
+    """训练员的暂存上限不足以容纳一个（分数 + 权重）块。"""
+
+    error_type = "scratch_limit"
+
+
+class ComputeLimitError(LabError):
+    """下一次分块计算会突破训练的总 QK 实算上限，训练被提前停止。"""
+
+    error_type = "compute_limit"
+
+
 class InputTooLarge(LabError):
     error_type = "too_large"
 
 
 @dataclass(frozen=True)
 class ExperimentConfig:
-    """一次对照实验的数值与组批配置。"""
+    """一次对照实验的数值与组批配置。
+
+    * ``cap``            每个微批（拼接输入行）的词元上限；
+    * ``scratch_budget`` 训练员设置的暂存上限：**同时**存放的注意力分数元素
+                         与注意力权重元素的总数（fused 块里的 2 份）；
+    * ``qk_budget``      本次训练允许的 QK 实算元素总数上限（含重算）。
+    """
 
     cap: int = config.DEFAULT_CAP
     vocab_size: int = config.DEFAULT_VOCAB_SIZE
     d_model: int = config.DEFAULT_D_MODEL
     lr: float = config.DEFAULT_LR
     seed: int = config.DEFAULT_SEED
+    scratch_budget: int = config.DEFAULT_SCRATCH_BUDGET
+    qk_budget: int = config.DEFAULT_QK_BUDGET
 
     def to_dict(self) -> dict:
         return {
@@ -51,6 +79,8 @@ class ExperimentConfig:
             "d_model": self.d_model,
             "lr": self.lr,
             "seed": self.seed,
+            "scratch_budget": self.scratch_budget,
+            "qk_budget": self.qk_budget,
         }
 
 
@@ -108,6 +138,16 @@ def parse_config(payload: dict | None) -> ExperimentConfig:
         seed=_coerce_int(
             payload.get("seed"), "随机种子",
             minimum=0, maximum=2**31 - 1, default=config.DEFAULT_SEED,
+        ),
+        scratch_budget=_coerce_int(
+            payload.get("scratch_budget"), "暂存上限",
+            minimum=config.MIN_SCRATCH_BUDGET, maximum=config.MAX_SCRATCH_BUDGET,
+            default=config.DEFAULT_SCRATCH_BUDGET,
+        ),
+        qk_budget=_coerce_int(
+            payload.get("qk_budget"), "QK 实算总上限",
+            minimum=config.MIN_QK_BUDGET, maximum=config.MAX_QK_BUDGET,
+            default=config.DEFAULT_QK_BUDGET,
         ),
     )
 
@@ -185,3 +225,22 @@ def parse_request_docs(payload: dict, cfg: ExperimentConfig) -> list[np.ndarray]
     if text is None:
         raise TokenParseError("请求中缺少 text 或 sequences 字段。")
     return parse_text_sequences(text, cfg.vocab_size)
+
+
+def parse_training_budgets(payload: dict) -> tuple[int | None, int | None]:
+    """把暂存上限 / QK 总上限的原始值解析成整数（None 表示沿用页面值）。
+
+    只做类型与范围校验，范围常量在 :mod:`config`；单独抽出来便于 API 清晰
+    回报“哪一项参数不合法”。
+    """
+    scratch = _coerce_int(
+        payload.get("scratch_budget"), "暂存上限",
+        minimum=config.MIN_SCRATCH_BUDGET, maximum=config.MAX_SCRATCH_BUDGET,
+        default=config.DEFAULT_SCRATCH_BUDGET,
+    )
+    qk = _coerce_int(
+        payload.get("qk_budget"), "QK 实算总上限",
+        minimum=config.MIN_QK_BUDGET, maximum=config.MAX_QK_BUDGET,
+        default=config.DEFAULT_QK_BUDGET,
+    )
+    return scratch, qk

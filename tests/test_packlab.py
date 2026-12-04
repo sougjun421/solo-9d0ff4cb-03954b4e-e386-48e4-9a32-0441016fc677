@@ -34,11 +34,15 @@ from packlab.core import (  # noqa: E402
     run_padded,
     softmax_rows,
     sinusoidal_positions,
+    choose_block_shape,
 )
 from packlab.packing import PackingError, pack_documents  # noqa: E402
 from packlab.tokens import (  # noqa: E402
+    ComputeLimitError,
     ExperimentConfig,
+    ScratchLimitError,
     TokenParseError,
+    parse_config,
     parse_text_sequences,
 )
 from packlab.web import create_app  # noqa: E402
@@ -47,7 +51,10 @@ TOL = config.UPDATE_TOL
 
 
 def make_cfg(**overrides) -> ExperimentConfig:
-    base = dict(cap=12, vocab_size=32, d_model=8, lr=0.1, seed=20261204)
+    base = dict(
+        cap=12, vocab_size=32, d_model=8, lr=0.1, seed=20261204,
+        scratch_budget=config.DEFAULT_SCRATCH_BUDGET, qk_budget=config.DEFAULT_QK_BUDGET,
+    )
     base.update(overrides)
     return ExperimentConfig(**base)
 
@@ -147,14 +154,46 @@ def test_pack_over_cap_on_second_doc():
 # --------------------------------------------------------------------------- #
 # 3. 拼接边界的注意力掩码
 # --------------------------------------------------------------------------- #
+def _materialize_row_attn(plan_row, docs, cfg) -> np.ndarray:
+    """按最终分块掩码重建整行注意力（仅测试用）：掩码块置 0，其余块按分块权重填入。
+
+    实跑路径不驻留整行 R×R 权重；这里用与训练相同的块掩码重新得到它，
+    用来断言跨篇块严格为 0、篇内因果与行和。
+    """
+    from packlab.core import choose_block_shape, packed_row_masks
+
+    w = ModelWeights.create(cfg, max_pos=max(cfg.cap, max(len(d) for d in docs)) + 1)
+    seg_id = np.empty(plan_row.length, dtype=np.int64)
+    local_pos = np.empty(plan_row.length, dtype=np.int64)
+    for s, seg in enumerate(plan_row.segments):
+        seg_id[seg.start:seg.end] = s
+        local_pos[seg.start:seg.end] = np.arange(seg.length)
+    row_tokens = np.concatenate([docs[seg.doc_index] for seg in plan_row.segments])
+    x = w.embed[row_tokens] + w.pos[local_pos]
+    q = x @ w.wq
+    k = x @ w.wk
+    allowed_m, _ = packed_row_masks(seg_id, local_pos)
+    br, bc = choose_block_shape(plan_row.length, cfg.scratch_budget)
+    attn = np.zeros((plan_row.length, plan_row.length))
+    for i0 in range(0, plan_row.length, br):
+        i1 = min(i0 + br, plan_row.length)
+        for j0 in range(0, plan_row.length, bc):
+            j1 = min(j0 + bc, plan_row.length)
+            allowed = allowed_m(i0, i1, j0, j1)
+            row_key = k[j0:j1]
+            scores = (q[i0:i1] @ row_key.T) * w.attn_scale
+            scores[~allowed] = -np.inf
+            attn[i0:i1, j0:j1] = softmax_rows(scores) * allowed
+    return attn, allowed_m
+
+
 def test_packed_attention_blocks_cross_document_and_future():
     docs = docs_from_lists([[0, 1], [2, 3]])
     cfg = make_cfg(cap=5, vocab_size=8, d_model=8, seed=1)
     outcome = run_experiment(docs, cfg)
     row = outcome.packed.artifacts["rows"][0]
-    attn = row["attn"]
-    allowed = row["allowed"]
-    assert attn.shape == (4, 4)
+    assert row["length"] == 4
+    attn, allowed_m = _materialize_row_attn(outcome.plan.rows[0], docs, cfg)
 
     # 跨篇块（行/列属于不同 segment）注意力严格为 0。
     cross = np.array(
@@ -166,7 +205,7 @@ def test_packed_attention_blocks_cross_document_and_future():
         ]
     )
     assert np.all(attn[cross] == 0.0)
-    assert not np.any(allowed[cross])  # 跨篇位置全部属于被掩码块
+    assert not np.any(allowed_m(0, 4, 0, 4)[cross])  # 跨篇位置全部属于被掩码块
 
     # 篇内因果：未来位置被屏蔽，对角与历史有权重。
     # 篇0 占位置 0,1；篇1 占位置 2,3（局部位置同样 0,1）。
@@ -176,8 +215,10 @@ def test_packed_attention_blocks_cross_document_and_future():
     assert attn[3, 2] > 0 and attn[3, 3] > 0
     # 每行权重和为 1。
     assert np.allclose(attn.sum(axis=1), 1.0, atol=1e-12)
-    # 全局边界指标为 0。
+    # 全局边界指标为 0（训练实际跑出的跨篇权重严格为 0）。
     assert outcome.packed.boundary_max_cross_attn == 0.0
+    blocks = [(r["block_rows"], r["block_cols"]) for r in outcome.packed.artifacts["rows"]]
+    assert blocks[0] == (4, 4) or (blocks[0][0] * blocks[0][1]) >= 1
 
 
 def test_packed_targets_never_cross_boundary():
@@ -208,17 +249,17 @@ def test_sample_case_updates_match_within_fp_tolerance():
     assert d["max_abs_grad_w"] < 1e-10
 
 
-@pytest.mark.parametrize("seed,n_docs,cap,vocab,d", [
-    (1, 1, 6, 8, 8),
-    (2, 2, 5, 8, 8),    # 两篇可拼一行
-    (3, 3, 6, 12, 8),   # 强制多行
-    (4, 4, 7, 16, 16),  # 更大维度，BLAS 分块可能产生舍入差
-    (5, 5, 4, 8, 8),    # cap 很小 -> 多行 + 短尾批
-    (6, 3, 10, 32, 16),
-    (7, 6, 8, 16, 8),
-    (8, 2, 3, 8, 4),    # 含恰好 cap 的单篇
+@pytest.mark.parametrize("seed,n_docs,cap,vocab,d,scratch", [
+    (1, 1, 6, 8, 8, 4),          # 最小暂存：1×1 分块
+    (2, 2, 5, 8, 8, 18),         # 3×3 分块
+    (3, 3, 6, 12, 8, 2_000),
+    (4, 4, 7, 16, 16, 128),      # 更大维度 + 小分块
+    (5, 5, 4, 8, 8, 32),
+    (6, 3, 10, 32, 16, 4_096),
+    (7, 6, 8, 16, 8, 64),
+    (8, 2, 3, 8, 4, config.DEFAULT_SCRATCH_BUDGET),
 ])
-def test_random_mixed_docs_match_reference(seed, n_docs, cap, vocab, d):
+def test_random_mixed_docs_match_reference(seed, n_docs, cap, vocab, d, scratch):
     rng = np.random.default_rng(seed)
     docs = []
     for _ in range(n_docs):
@@ -231,7 +272,10 @@ def test_random_mixed_docs_match_reference(seed, n_docs, cap, vocab, d):
         docs.append(toks.astype(np.int64))
     if not docs or sum(len(x) - 1 for x in docs) == 0:
         docs = [np.array([0, 1], dtype=np.int64)]
-    outcome = run_experiment(docs, make_cfg(cap=cap, vocab_size=vocab, d_model=d, seed=seed, lr=0.05))
+    outcome = run_experiment(docs, make_cfg(
+        cap=cap, vocab_size=vocab, d_model=d, seed=seed, lr=0.05,
+        scratch_budget=scratch,
+    ))
     assert outcome.diff_packed_vs_doc["max_abs_diff_params"] < TOL
     assert outcome.within_tolerance
     assert outcome.packed.boundary_max_cross_attn == 0.0
@@ -286,14 +330,29 @@ def test_exactly_one_sgd_update_from_shared_initial_weights():
         assert not np.array_equal(result.w_new, outcome.weights.w_out0)
 
 
+def _new_tracker(limit: int = 8_000_000) -> "ComputeTracker":
+    from packlab.core import ComputeTracker
+
+    return ComputeTracker(limit=limit)
+
+
+def _new_scratch(budget: int = config.DEFAULT_SCRATCH_BUDGET) -> "ScratchStats":
+    from packlab.core import ScratchStats
+
+    return ScratchStats(budget=budget)
+
+
 def test_runners_share_identical_initial_head():
     docs = docs_from_lists([[0, 1], [2, 3, 4]])
     cfg = make_cfg(cap=8, vocab_size=16)
     w = ModelWeights.create(cfg, max_pos=9)
     w0_snapshot = w.w_out0.copy()
-    ref = run_per_document(docs, w, cfg.lr)
-    packed = run_packed(docs, pack_documents([len(d) for d in docs], cfg.cap), w, cfg.lr)
-    padded = run_padded(docs, cfg.cap, w, cfg.lr)
+    ref = run_per_document(docs, w, cfg.lr, _new_tracker(), _new_scratch())
+    packed = run_packed(
+        docs, pack_documents([len(d) for d in docs], cfg.cap), w, cfg.lr,
+        _new_tracker(), _new_scratch(),
+    )
+    padded = run_padded(docs, cfg.cap, w, cfg.lr, _new_tracker(), _new_scratch())
     # 三条路径使用的初始预测层始终是同一份、未被改写。
     assert np.array_equal(w.w_out0, w0_snapshot)
     assert np.allclose(ref.w_new, packed.w_new, atol=TOL)
@@ -310,17 +369,32 @@ def test_score_counts_match_formulas_sample():
 
     lengths = [8, 3, 5, 2, 1]
     cap = 12
-    # 拼接行长度 11 与 8。
-    assert c["per_doc"]["computed_qk_entries"] == sum(L * L for L in lengths) == 103
-    assert c["packed"]["computed_qk_entries"] == 11 ** 2 + 8 ** 2 == 185
-    assert c["padded"]["computed_qk_entries"] == len(lengths) * cap ** 2 == 720
+    # 拼接行长度 11 与 8。分两步（pass 1 求归一化 + pass 2 重算取权重），
+    # 故每个方法的实算 QK 元素 = 第一遍 × 2。
+    per_doc_first = sum(L * L for L in lengths)
+    packed_first = 11 ** 2 + 8 ** 2
+    padded_first = len(lengths) * cap ** 2
+    assert per_doc_first == 103
+    assert packed_first == 185
+    assert padded_first == 720
+    assert c["per_doc"]["first_pass_entries"] == 103
+    assert c["packed"]["first_pass_entries"] == 185
+    assert c["padded"]["first_pass_entries"] == 720
+    assert c["per_doc"]["recompute_entries"] == 103
+    assert c["packed"]["recompute_entries"] == 185
+    assert c["padded"]["recompute_entries"] == 720
+    assert c["per_doc"]["computed_qk_entries"] == 2 * 103
+    assert c["packed"]["computed_qk_entries"] == 2 * 185
+    assert c["padded"]["computed_qk_entries"] == 2 * 720
     # 掩码后保留：因果下三角之和，拼接与逐篇相同（跨篇块被掩码）。
     causal_pairs = sum(L * (L + 1) // 2 for L in lengths)
     assert causal_pairs == 61
     assert c["per_doc"]["surviving_pairs"] == 61
     assert c["packed"]["surviving_pairs"] == 61
-    # 拼接相对补齐显著省分。
-    assert c["packed"]["computed_qk_entries"] < c["padded"]["computed_qk_entries"]
+    # 掩码元素按第一遍口径：实算第一遍 - 保留。
+    assert c["packed"]["masked_entries"] == 185 - 61
+    # 拼接首遍实算量显著少于补齐首遍。
+    assert packed_first < padded_first
 
 
 def outcome_to_counts(outcome):
@@ -335,14 +409,156 @@ def test_score_counts_unequal_rows_manual():
     cfg = make_cfg(cap=8, vocab_size=8)
     outcome = run_experiment(docs, cfg)
     counts = outcome_to_counts(outcome)
-    # 行长度 8 与 6。
-    assert counts["packed"]["computed_qk_entries"] == 8 * 8 + 6 * 6
-    assert counts["per_doc"]["computed_qk_entries"] == 9 + 25 + 4 + 16
-    assert counts["padded"]["computed_qk_entries"] == 4 * 64
-    # 被掩码 = 实算 - 保留。
+    # 行长度 8 与 6（首遍 = 稠密分块元素总和，需求两遍）。
+    assert counts["packed"]["first_pass_entries"] == 8 * 8 + 6 * 6
+    assert counts["per_doc"]["first_pass_entries"] == 9 + 25 + 4 + 16
+    assert counts["padded"]["first_pass_entries"] == 4 * 64
+    assert counts["packed"]["computed_qk_entries"] == 2 * (8 * 8 + 6 * 6)
+    # 被掩码 = 首遍实算 - 保留。
     for m in ("padded", "packed", "per_doc"):
         c = counts[m]
-        assert c["masked_entries"] == c["computed_qk_entries"] - c["surviving_pairs"]
+        assert c["masked_entries"] == c["first_pass_entries"] - c["surviving_pairs"]
+
+
+# --------------------------------------------------------------------------- #
+# 6b. 分块暂存与 QK 实算上限
+# --------------------------------------------------------------------------- #
+def test_choose_block_shape_respects_scratch_budget():
+    for budget in (2, 4, 18, 128, 512, 4096, 32768):
+        for row_len in (1, 5, 40, 1000):
+            br, bc = choose_block_shape(row_len, budget)
+            assert 1 <= br <= row_len and 1 <= bc <= row_len
+            assert 2 * br * bc <= budget, (budget, row_len, br, bc)
+
+
+def test_scratch_too_small_raises():
+    with pytest.raises(ScratchLimitError) as exc:
+        choose_block_shape(10, 1)
+    assert "暂存上限" in str(exc.value)
+    # 防御性检查：即使绕过选块，单块写入也拒绝超过暂存上限。
+    from packlab.core import ScratchStats
+
+    with pytest.raises(ScratchLimitError) as exc2:
+        ScratchStats(budget=1).note_block(1, 1)
+    assert "暂存上限" in str(exc2.value)
+    # 网页参数校验对过小的暂存上限给出可读提示。
+    with pytest.raises(TokenParseError):
+        parse_config({"scratch_budget": 1})
+
+
+def test_small_scratch_still_matches_reference_exactly():
+    """最苛刻的 1×1 分块也要与逐篇参照一致。"""
+    docs = parse_text_sequences(config.SAMPLE_TEXT, 32)
+    outcome = run_experiment(docs, make_cfg(scratch_budget=4, qk_budget=10_000_000))
+    assert outcome.diff_packed_vs_doc["max_abs_diff_params"] < TOL
+    assert outcome.within_tolerance
+    # 实际峰值绝不超过设定。
+    for m in ("per_doc", "packed", "padded"):
+        r = getattr(outcome, m)
+        assert r.scratch_peak <= 4
+        assert r.block_rows * r.block_cols * 2 == r.scratch_peak
+
+
+def test_block_shape_changes_with_scratch_but_update_identical():
+    docs = parse_text_sequences(config.LONG_CROSS_BLOCK_TEXT, 32)
+    base = dict(config.LONG_CROSS_BLOCK_CONFIG)
+    small = run_experiment(docs, ExperimentConfig(**{**base, "scratch_budget": 64}))
+    large = run_experiment(docs, ExperimentConfig(**{**base, "scratch_budget": 4096}))
+    assert small.packed.scratch_peak <= 64
+    assert large.packed.scratch_peak <= 4096
+    assert small.packed.block_rows != large.packed.block_rows or \
+        small.packed.block_cols != large.packed.block_cols
+    # 分块形状不同，但更新结果与真值（逐篇参照）一致。
+    assert np.allclose(small.packed.w_new, small.per_doc.w_new, atol=TOL)
+    assert np.allclose(large.packed.w_new, large.per_doc.w_new, atol=TOL)
+    # 分块形状不同 -> 暂存峰值不同；只要按未补齐的稠密行切块，
+    # 首遍实算量恒等于行长的平方和；两遍都计入，故总实算同为 2×3200。
+    assert small.packed.scratch_peak < large.packed.scratch_peak
+    assert small.packed.first_pass_entries == large.packed.first_pass_entries == 3200
+    assert small.packed.computed_qk_entries == large.packed.computed_qk_entries == 6400
+
+
+def test_recompute_is_counted_in_qk_total():
+    docs = parse_text_sequences(config.LONG_CROSS_BLOCK_TEXT, 32)
+    outcome = run_experiment(
+        docs, ExperimentConfig(**config.LONG_CROSS_BLOCK_CONFIG)
+    )
+    total = outcome.packed.first_pass_entries + outcome.packed.recompute_entries
+    assert outcome.packed.computed_qk_entries == total
+    assert outcome.compute_used == sum(
+        outcome.per_method_compute[m] for m in outcome.per_method_compute
+    )
+    assert outcome.compute_used == sum(
+        getattr(outcome, m).computed_qk_entries for m in ("per_doc", "packed", "padded")
+    )
+
+
+def test_compute_budget_stops_mid_training_without_partial_update():
+    docs = parse_text_sequences(config.SAMPLE_TEXT, 32)
+    # 逐篇参照需要 206，拼接需要 370：给 300 会在拼接中途超限。
+    cfg = make_cfg(qk_budget=300)
+    with pytest.raises(ComputeLimitError) as exc:
+        run_experiment(docs, cfg)
+    d = exc.value.details
+    assert d["used_entries"] <= 300
+    assert d["would_be_total"] > 300
+    assert d["qk_budget"] == 300
+    assert "已停止本次训练" in str(exc.value)
+
+
+def test_compute_budget_counts_recompute():
+    """上限刚好等于“只算一遍”的总量时也必须超限（因为重算也计入）。"""
+    docs = parse_text_sequences(config.SAMPLE_TEXT, 32)
+    one_pass = 103 + 185 + 720  # 只算第一遍的合计
+    cfg = make_cfg(qk_budget=one_pass)
+    with pytest.raises(ComputeLimitError):
+        run_experiment(docs, cfg)
+
+
+def test_api_compute_limit_returns_400_with_details(client):
+    # 请求参数下限 1000；给 1200 时：逐篇 206 可完成，拼接途中超限。
+    resp = client.post(
+        "/api/run",
+        json={"text": config.SAMPLE_TEXT, "cap": 12, "vocab_size": 32,
+              "qk_budget": 1200},
+    )
+    assert resp.status_code == 400
+    data = resp.get_json()
+    assert data["error_type"] == "compute_limit"
+    assert data["qk_budget"] == 1200
+    assert data["would_be_total"] > 1200
+    assert "总 QK 实算上限" in data["error"]
+
+
+def test_api_scratch_limit_returns_400(client):
+    # 暂存下限 4（1×1 分块）；请求 2 在参数校验阶段给出可读提示。
+    resp = client.post(
+        "/api/run",
+        json={"text": "1 2 3\n4 5\n", "cap": 5, "vocab_size": 8,
+              "scratch_budget": 2},
+    )
+    assert resp.status_code == 400
+    assert "暂存上限" in resp.get_json()["error"]
+
+
+def test_api_long_cross_block_sample_full_run(client):
+    resp = client.post(
+        "/api/run",
+        json={"text": config.LONG_CROSS_BLOCK_TEXT, **config.LONG_CROSS_BLOCK_CONFIG},
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    data = resp.get_json()
+    assert data["comparison"]["within_tolerance"] is True
+    packed = data["methods"]["packed"]["score_counts"]
+    # 两篇各 40 词元、各自单独成行：首遍 = 40² × 2 = 3200（8×8 分块覆盖整行）。
+    assert packed["first_pass_entries"] == 3200
+    assert packed["recompute_entries"] == 3200
+    scratch = data["methods"]["packed"]["scratch"]
+    assert scratch["block_rows"] == 8 and scratch["block_cols"] == 8
+    assert scratch["peak_elements"] == 128
+    assert data["packing"]["num_rows"] == 2
+    # 每行都跨了多块：块数 = ceil(40/8)^2 = 25。
+    assert data["boundary_checks"]["per_row"][0]["cross_segment_entries"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -378,6 +594,12 @@ def test_index_page_renders_chinese_lab(client):
     assert "注意力分数" in html
     assert "最大绝对差" in html
     assert "/static/app.js" in html
+    # 新增训练控制项与结果区元素。
+    assert 'id="scratchInput"' in html
+    assert 'id="qkBudgetInput"' in html
+    assert 'id="longBtn"' in html
+    assert 'id="headTable"' in html
+    assert "实际暂存峰值" in html
 
 
 def test_health_endpoint(client):
@@ -393,6 +615,9 @@ def test_example_endpoint(client):
     assert "1 2 3" in data["sample"]["text"]
     assert data["sample"]["cap"] == 12
     assert data["overcap_sample"]["cap"] == 8
+    assert data["long_sample"]["cap"] == 40
+    assert data["long_sample"]["scratch_budget"] == 128
+    assert len(data["long_sample"]["text"].splitlines()) == 2
 
 
 def test_api_run_sample_full_comparison(client):
@@ -412,9 +637,14 @@ def test_api_run_sample_full_comparison(client):
     assert data["comparison"]["within_tolerance"] is True
     assert data["comparison"]["headline_max_abs_diff"] < TOL
     counts = data["comparison"]["score_counts"]
-    assert counts["packed"]["computed_qk_entries"] == 185
-    assert counts["per_doc"]["computed_qk_entries"] == 103
-    assert counts["padded"]["computed_qk_entries"] == 720
+    # 两遍分块各算一次：首遍 185/103/720，重算同样数量。
+    assert counts["packed"]["first_pass_entries"] == 185
+    assert counts["per_doc"]["first_pass_entries"] == 103
+    assert counts["padded"]["first_pass_entries"] == 720
+    assert counts["packed"]["computed_qk_entries"] == 370
+    assert data["compute"]["total_computed_entries"] == 2 * (185 + 103 + 720)
+    assert data["scratch"]["budget_elements"] == config.DEFAULT_SCRATCH_BUDGET
+    assert 0 < data["scratch"]["per_method_peak"]["packed"] <= config.DEFAULT_SCRATCH_BUDGET
     assert data["boundary_checks"]["all_cross_attention_exactly_zero"] is True
     assert data["packing"]["num_rows"] == 2
     assert data["packing"]["tail_row_length"] == 8

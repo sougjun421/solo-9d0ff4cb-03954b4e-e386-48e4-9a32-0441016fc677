@@ -1,4 +1,10 @@
-/* 拼接组批试验台前端：收集输入 -> POST /api/run -> 渲染对照结果。 */
+/* 拼接组批试验台前端：收集输入 -> POST /api/run -> 渲染对照结果。
+ *
+ * 关键交互：
+ * - “暂存上限 / QK 实算总上限”随请求提交；实算超限时后端返回 400，
+ *   前端提示超限并**保留上一次成功结果**（不清空结果区）。
+ * - 首次成功运行后才显示结果区；失败但已有旧结果时只在顶部叠加错误提示。
+ */
 (function () {
   "use strict";
 
@@ -10,8 +16,11 @@
     vocab: $("vocabInput"),
     lr: $("lrInput"),
     seed: $("seedInput"),
+    scratch: $("scratchInput"),
+    qkBudget: $("qkBudgetInput"),
     runBtn: $("runBtn"),
     sampleBtn: $("sampleBtn"),
+    longBtn: $("longBtn"),
     overcapBtn: $("overcapBtn"),
     clearBtn: $("clearBtn"),
     alertBox: $("alertBox"),
@@ -22,11 +31,18 @@
     statPred: $("statPred"),
     statRows: $("statRows"),
     statTail: $("statTail"),
+    statCompute: $("statCompute"),
+    statComputeBadge: $("statComputeBadge"),
+    statScratch: $("statScratch"),
+    statScratchBadge: $("statScratchBadge"),
     statDiff: $("statDiff"),
     statDiffBadge: $("statDiffBadge"),
     planWrap: $("planWrap"),
     scoreBars: $("scoreBars"),
     scoreTbody: $("scoreTbody"),
+    headSummary: $("headSummary"),
+    headThead: $("headThead"),
+    headTbody: $("headTbody"),
     equivTbody: $("equivTbody"),
     lossTbody: $("lossTbody"),
     archBox: $("archBox"),
@@ -34,6 +50,8 @@
   };
 
   const SEG_COLORS = 12;
+  // 最近一次成功结果；超限失败时仍保留在结果区，供用户对照。
+  let lastGoodData = null;
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -59,15 +77,16 @@
     return `${Number(x).toFixed(2)}%`;
   }
 
-  function showAlert(message, kind) {
+  function showAlert(message, kind, extra) {
     els.alertBox.hidden = false;
     els.alertBox.className = `alert alert-${kind || "error"}`;
-    els.alertBox.textContent = message;
+    els.alertBox.innerHTML = escapeHtml(message) +
+      (extra ? `<div class="alert-extra">${extra}</div>` : "");
   }
 
   function clearAlert() {
     els.alertBox.hidden = true;
-    els.alertBox.textContent = "";
+    els.alertBox.innerHTML = "";
   }
 
   function setLoading(loading) {
@@ -83,6 +102,8 @@
       vocab_size: Number(els.vocab.value),
       lr: Number(els.lr.value),
       seed: Number(els.seed.value),
+      scratch_budget: Number(els.scratch.value),
+      qk_budget: Number(els.qkBudget.value),
     };
   }
 
@@ -98,12 +119,18 @@
     els.vocab.value = sample.vocab_size;
     els.lr.value = sample.lr;
     els.seed.value = sample.seed;
+    if (sample.scratch_budget != null) els.scratch.value = sample.scratch_budget;
+    if (sample.qk_budget != null) els.qkBudget.value = sample.qk_budget;
     clearAlert();
   }
 
   function fillSample(kind) {
     return fetchExample()
-      .then((data) => applySample(kind === "overcap" ? data.overcap_sample : data.sample))
+      .then((data) => {
+        if (kind === "overcap") applySample(data.overcap_sample);
+        else if (kind === "long") applySample(data.long_sample);
+        else applySample(data.sample);
+      })
       .catch((err) => showAlert(`加载示例失败：${err.message}`, "error"));
   }
 
@@ -117,7 +144,7 @@
       els.verdict.innerHTML =
         `<span>✅ 单步更新一致：拼接组批与逐篇参照的更新后参数最大绝对差 ` +
         `<code>${fmtSci(diff)}</code> &lt; 容差 <code>${tol}</code></span>` +
-        `<span class="verdict-detail">两条路径从同一初始权重出发、损失口径相同、整组各只更新一次；差异仅来自稠密矩阵的浮点舍入。</span>`;
+        `<span class="verdict-detail">两条路径从同一初始权重出发、损失口径相同、整组各只更新一次；差异仅来自分块矩阵的浮点舍入。</span>`;
     } else {
       els.verdict.className = "verdict verdict-fail";
       els.verdict.innerHTML =
@@ -127,11 +154,23 @@
 
   function renderStats(data) {
     const cmp = data.comparison;
+    const mc = data.methods.packed.score_counts;
+    const scratch = data.methods.packed.scratch;
     els.statDocs.textContent = fmtInt(data.documents.length);
     els.statPred.textContent = fmtInt(data.methods.per_doc.n_predict);
     els.statRows.textContent = fmtInt(data.packing.num_rows);
     els.statTail.textContent =
       `· 尾批 ${data.packing.tail_row_length}/${data.packing.cap} 词元`;
+
+    els.statCompute.textContent = `${fmtInt(data.compute.total_computed_entries)} / ${fmtInt(data.compute.qk_budget_entries)}`;
+    const usedPct = (data.compute.total_computed_entries / data.compute.qk_budget_entries) * 100;
+    els.statComputeBadge.innerHTML =
+      `<span class="pill ${usedPct < 60 ? "pill-pass" : "pill-warn"}">用掉上限 ${fmtPct(usedPct)} · 首遍 ${fmtInt(mc.first_pass_entries)} + 重算 ${fmtInt(mc.recompute_entries)}</span>`;
+
+    els.statScratch.textContent = `${fmtInt(scratch.peak_elements)} 元素`;
+    els.statScratchBadge.innerHTML =
+      `<span class="pill pill-neutral">分块 ${scratch.block_rows}×${scratch.block_cols} · 上限 ${fmtInt(scratch.budget_elements)}</span>`;
+
     els.statDiff.textContent = fmtSci(cmp.headline_max_abs_diff);
     els.statDiffBadge.innerHTML = cmp.within_tolerance
       ? `<span class="pill pill-pass">通过浮点误差核对</span>`
@@ -140,6 +179,7 @@
 
   function renderPlan(data) {
     const cap = data.packing.cap;
+    const blocksByRow = data.boundary_checks.per_row || [];
     const rowsHtml = data.packing.rows
       .map((row) => {
         const chips = row.segments
@@ -163,11 +203,16 @@
         const tailTag = row.is_tail
           ? `<span class="pill pill-warn tail-tag">尾批较短</span>`
           : "";
+        const blk = blocksByRow.find((b) => b.row_index === row.row_index);
+        const blockTag = blk
+          ? `<span class="pill pill-neutral">分块 ${blk.block_rows}×${blk.block_cols}</span>`
+          : "";
         return (
           `<div class="plan-row">
              <div class="plan-row-head">
                <span class="plan-row-title">微批 ${row.row_index + 1}（输入行 ${row.row_index + 1}）</span>
                ${tailTag}
+               ${blockTag}
                <span class="plan-row-meta">行长度 ${row.length} / 上限 ${cap} · 利用率 ${utilPct}%</span>
                <div class="util-bar"><div class="util-fill" style="width:${utilPct}%"></div></div>
              </div>
@@ -192,9 +237,9 @@
     };
     const counts = data.comparison.score_counts;
     const maxRaw = Math.max(...order.map((m) => counts[m].computed_qk_entries));
-    const paddedRaw = counts.padded.computed_qk_entries;
+    const paddedFirst = counts.padded.first_pass_entries;
 
-    // 柱状图
+    // 柱状图（按含重算的实算总量）
     els.scoreBars.innerHTML = order
       .map((m) => {
         const raw = counts[m].computed_qk_entries;
@@ -203,7 +248,7 @@
           `<div class="bar-row">
              <div class="bar-label">${meta[m].name}</div>
              <div class="bar-track"><div class="bar-fill ${meta[m].cls}" style="width:${width}%"></div></div>
-             <div class="bar-value">${fmtInt(raw)} 分</div>
+             <div class="bar-value">${fmtInt(raw)} 元素</div>
            </div>`
         );
       })
@@ -213,6 +258,8 @@
     els.scoreTbody.innerHTML = order
       .map((m) => {
         const c = counts[m];
+        const method = data.methods[m];
+        const scratch = method.scratch;
         const struct =
           m === "padded"
             ? `${data.documents.length} 行 × ${data.config.cap}²`
@@ -223,15 +270,16 @@
         if (m === "padded") {
           rel = `<span class="muted-cell">基准 100%</span>`;
         } else {
-          const pct = paddedRaw > 0 ? ((c.computed_qk_entries - paddedRaw) / paddedRaw) * 100 : 0;
+          const pct = paddedFirst > 0 ? ((c.first_pass_entries - paddedFirst) / paddedFirst) * 100 : 0;
           const cls = pct < 0 ? "good" : "bad";
-          rel = `<span class="${cls}">${pct < 0 ? "少算 " : "多算 "}${fmtPct(Math.abs(pct))} 实算元素</span>`;
+          rel = `<span class="${cls}">${pct < 0 ? "少算 " : "多算 "}${fmtPct(Math.abs(pct))} 首遍</span>`;
         }
         return (
           `<tr>
              <td><div class="method-name">${meta[m].name}</div><div class="method-desc">${meta[m].desc}</div></td>
              <td class="num">${escapeHtml(struct)}</td>
-             <td class="num"><b>${fmtInt(c.computed_qk_entries)}</b></td>
+             <td class="num">${scratch.block_rows}×${scratch.block_cols}</td>
+             <td class="num"><b>${fmtInt(c.computed_qk_entries)}</b><div class="method-desc">${fmtInt(c.first_pass_entries)} + ${fmtInt(c.recompute_entries)}</div></td>
              <td class="num">${fmtInt(c.surviving_pairs)}</td>
              <td class="num muted-cell">${fmtInt(c.masked_entries)}</td>
              <td class="num">${rel}</td>
@@ -239,6 +287,43 @@
         );
       })
       .join("");
+  }
+
+  function renderUpdatedHead(data) {
+    const s = data.methods.packed.updated_head;
+    const dModel = data.architecture.d_model;
+    const vocab = data.architecture.vocab_size;
+    els.headSummary.innerHTML =
+      `<div class="arch-item"><span class="k">W_out 形状</span>${dModel} × ${vocab}（d_model × vocab）</div>
+       <div class="arch-item"><span class="k">b_out 形状</span>${vocab}（vocab）</div>
+       <div class="arch-item"><span class="k">更新方式</span>整组一次 SGD，lr=${data.config.lr}，seed=${data.config.seed}</div>
+       <div class="arch-item"><span class="k">本次产物</span>取“拼接组批”列，其余两列仅作一致性对照</div>`;
+
+    // W_out 数值表：每行一个 d_model 维度、每列一个词元 id，均取“拼接组批”产物；
+    // b_out 附在最后一行为独立行。三套参数的差异在下方摘要里给出。
+    const wPacked = s.w_out;
+    const bPacked = s.b_out;
+    els.headThead.innerHTML =
+      `<th>维度 / 词元 id</th>` +
+      Array.from({ length: vocab }, (_, j) => `<th class="num">${j}</th>`).join("");
+    const wRows = wPacked
+      .map((row, i) => {
+        const cells = row.map((v) => `<td class="num mono-cell">${Number(v).toFixed(4)}</td>`).join("");
+        return `<tr><th class="row-head">d${i}</th>${cells}</tr>`;
+      })
+      .join("");
+    const bRow =
+      `<tr><th class="row-head">b_out</th>` +
+      bPacked.map((v) => `<td class="num mono-cell">${Number(v).toFixed(4)}</td>`).join("") +
+      `</tr>`;
+    els.headTbody.innerHTML = wRows + bRow;
+
+    // 三列差异摘要
+    const cmp = data.comparison;
+    const diffSummary =
+      `<div class="arch-item"><span class="k">拼接 vs 逐篇</span>max|ΔW_out| = ${fmtSci(cmp.packed_vs_per_doc.max_abs_diff_w)}，max|Δb_out| = ${fmtSci(cmp.packed_vs_per_doc.max_abs_diff_b)}</div>
+       <div class="arch-item"><span class="k">补齐 vs 逐篇</span>max|ΔW_out| = ${fmtSci(cmp.padded_vs_per_doc.max_abs_diff_w)}，max|Δb_out| = ${fmtSci(cmp.padded_vs_per_doc.max_abs_diff_b)}</div>`;
+    els.headSummary.innerHTML += diffSummary;
   }
 
   function renderEquivalence(data) {
@@ -293,6 +378,7 @@
          <div class="arch-item"><span class="k">冻结参数 / 初始权重</span>${escapeHtml(a.frozen_parameters.join("；"))}</div>
          <div class="arch-item"><span class="k">优化器与更新次数</span>${escapeHtml(a.optimizer)}</div>
          <div class="arch-item"><span class="k">损失</span>${escapeHtml(a.loss)}</div>
+         <div class="arch-item"><span class="k">注意力调度</span>${escapeHtml(a.attention_schedule)}</div>
          <div class="arch-item"><span class="k">尾批处理</span>尾批行更短时只统计其真实预测词元，全局分母为全部有效预测位置数，不补零损失</div>
        </div>`;
   }
@@ -305,6 +391,7 @@
         (r) => `
         <div class="boundary-card">
           <h3>拼接微批 ${r.row_index + 1}（行长度 ${r.length}）</h3>
+          <div class="boundary-line">分块形状：${r.block_rows}×${r.block_cols}（暂存峰值 ${fmtInt(r.scratch_peak_elements)} 元素）</div>
           <div class="boundary-line">跨篇 QK 元素数：${fmtInt(r.cross_segment_entries)}</div>
           <div class="boundary-line">跨篇注意力权重最大值：${fmtSci(r.max_cross_segment_attention)}</div>
           <div class="boundary-line">跨篇注意力权重求和：${fmtSci(r.cross_segment_attention_sum)}</div>
@@ -334,9 +421,31 @@
     renderStats(data);
     renderPlan(data);
     renderScores(data);
+    renderUpdatedHead(data);
     renderEquivalence(data);
     renderBoundary(data);
-    els.results.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function renderLimitError(data) {
+    if (data.error_type === "compute_limit") {
+      const detail =
+        `<div>本次训练已停止，未产生新的参数更新。已用 ${fmtInt(data.used_entries)} / 上限 ${fmtInt(data.qk_budget)}；` +
+        `下一块还需 ${fmtInt(data.next_entries)}，累计会到 ${fmtInt(data.would_be_total)}。` +
+        `已完成的方法：${(data.completed_methods || []).length ? escapeHtml(data.completed_methods.join(" → ")) : "无"}。</div>` +
+        (lastGoodData
+          ? `<div>下方仍显示上一次成功结果（QK 实算 ${fmtInt(lastGoodData.compute.total_computed_entries)} 元素）。</div>`
+          : "");
+      showAlert(`⛔ ${data.error}`, "limit", detail);
+      return;
+    }
+    if (data.error_type === "scratch_limit") {
+      showAlert(`⛔ ${data.error}`, "limit",
+        lastGoodData ? "<div>下方仍显示上一次成功结果。</div>" : "");
+      return;
+    }
+    // 其他输入错误（组批超限、词表越界等）：不保留旧结果的误导性。
+    showAlert(data.error || "请求失败", "error",
+      lastGoodData ? "<div>（下方是上一次成功结果，本次输入未生效。）</div>" : "");
   }
 
   async function runExperiment() {
@@ -350,11 +459,12 @@
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) {
-        showAlert(data.error || `请求失败（HTTP ${resp.status}）`, "error");
-        els.results.hidden = true;
+        renderLimitError(data);
         return;
       }
+      lastGoodData = data;
       renderResult(data);
+      els.results.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) {
       showAlert(`请求后端失败：${err.message}。请确认 Flask 服务已启动。`, "error");
     } finally {
@@ -365,6 +475,7 @@
   // ------------------------------------------------------------------ events
   els.runBtn.addEventListener("click", runExperiment);
   els.sampleBtn.addEventListener("click", () => fillSample("sample"));
+  els.longBtn.addEventListener("click", () => fillSample("long").then(() => runExperiment()));
   els.overcapBtn.addEventListener("click", () => {
     // 超限示例填入后直接运行，让用户立刻看到“调大上限”提示。
     fillSample("overcap").then(() => runExperiment());
@@ -372,6 +483,7 @@
   els.clearBtn.addEventListener("click", () => {
     els.text.value = "";
     clearAlert();
+    lastGoodData = null;
     els.results.hidden = true;
     els.text.focus();
   });
