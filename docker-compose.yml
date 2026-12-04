@@ -1,0 +1,24 @@
+services:
+  packlab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: packlab-experiment:1.0.0
+    container_name: packlab-experiment
+    ports:
+      # 宿主 8000 -> 容器 8000；如需改宿主端口，改左侧即可，例如 "8080:8000"。
+      - "8000:8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8000
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+      interval: 10s
+      timeout: 4s
+      retries: 6
+      start_period: 5s

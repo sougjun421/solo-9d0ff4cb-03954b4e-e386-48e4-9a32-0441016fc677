@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>长短文档拼接组批试验台 · Flask + NumPy 单头因果注意力</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <div>
+      <h1>长短文档拼接组批试验台</h1>
+      <p class="subtitle">Flask 页面 · NumPy float64 实跑单头因果注意力 · 只训练词元预测层 · 整组单次更新</p>
+    </div>
+    <div class="header-badges">
+      <span class="badge badge-neutral">拼接 packing</span>
+      <span class="badge badge-neutral">块因果掩码</span>
+      <span class="badge badge-neutral">逐篇参照</span>
+      <span class="badge badge-neutral">浮点误差核对</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <!-- 输入区 -->
+  <section class="card" id="input-card">
+    <h2>1. 填入实验输入</h2>
+    <div class="input-grid">
+      <div class="textarea-wrap">
+        <label for="seqText">多篇整数词元序列（每行一篇；空格 / 逗号 / 方括号分隔均可，id 从 0 开始）</label>
+        <textarea id="seqText" spellcheck="false" rows="9"
+          placeholder="例如：&#10;1 2 3 4 5 6 7 8&#10;10 11 12&#10;20 21 22"></textarea>
+        <p class="hint">组批规则：按输入顺序把短文贪心拼进同一输入行，每行词元总数不超过“微批词元上限”；
+          若<b>单篇长度超过上限</b>，会提示调大上限（不会截断）。每篇位置从 0 起算，跨篇注意力与跨篇下一词元预测均被掩码。</p>
+      </div>
+      <div class="controls-wrap">
+        <div class="field">
+          <label for="capInput">每个微批的词元上限 <code>cap</code></label>
+          <input id="capInput" type="number" min="1" max="100000" step="1" value="12" />
+        </div>
+        <div class="field">
+          <label for="vocabInput">词表大小 <code>V</code>（词元 id 需 &lt; V）</label>
+          <input id="vocabInput" type="number" min="4" max="256" step="1" value="32" />
+        </div>
+        <div class="field">
+          <label for="lrInput">预测层 SGD 学习率 <code>lr</code></label>
+          <input id="lrInput" type="number" min="0.000001" max="10" step="0.01" value="0.1" />
+        </div>
+        <div class="field">
+          <label for="seedInput">初始权重随机种子（三种跑法共用同一初始权重）</label>
+          <input id="seedInput" type="number" min="0" max="2147483647" step="1" value="20261204" />
+        </div>
+        <div class="button-row">
+          <button id="runBtn" class="btn btn-primary" type="button">▶ 运行对照实验</button>
+        </div>
+        <div class="button-row button-row-secondary">
+          <button id="sampleBtn" class="btn btn-ghost" type="button">填入混合长短示例</button>
+          <button id="overcapBtn" class="btn btn-ghost" type="button">填入单篇超限示例</button>
+          <button id="clearBtn" class="btn btn-ghost" type="button">清空</button>
+        </div>
+        <p class="hint" id="loadingHint" hidden>正在用 NumPy 实跑三种跑法，请稍候…</p>
+      </div>
+    </div>
+    <div id="alertBox" class="alert" hidden role="alert"></div>
+  </section>
+
+  <!-- 结果区 -->
+  <section id="results" hidden>
+    <div id="verdictBanner" class="verdict"></div>
+
+    <section class="stat-grid" id="statCards">
+      <div class="stat-card"><div class="stat-label">序列篇数</div><div class="stat-value" id="statDocs">–</div></div>
+      <div class="stat-card"><div class="stat-label">实际参与预测的词元</div><div class="stat-value" id="statPred">–</div></div>
+      <div class="stat-card"><div class="stat-label">拼接微批行数（尾批长度）</div><div class="stat-value"><span id="statRows">–</span><span class="stat-sub" id="statTail"></span></div></div>
+      <div class="stat-card stat-card-highlight">
+        <div class="stat-label">更新后参数最大绝对差<br/>拼接 vs 逐篇参照</div>
+        <div class="stat-value" id="statDiff">–</div>
+        <div class="stat-sub" id="statDiffBadge"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. 拼接组批计划（同一输入行内多篇拼放，边界处位置清零、互不注意）</h2>
+      <div id="planWrap" class="plan-wrap"></div>
+    </section>
+
+    <section class="card">
+      <h2>3. 两种（+补齐基线）跑法各算了多少个注意力分数</h2>
+      <p class="hint">
+        口径：<b>实算 QK 分数元素</b> = NumPy 中 <code>Q @ Kᵀ</code> 实际产出的标量数（稠密矩阵大小，
+        因果上三角 / 跨篇块先算后掩码）；<b>掩码后保留</b> = softmax 真正加权的 (query, key) 对数。
+      </p>
+      <div class="bar-chart" id="scoreBars"></div>
+      <div class="table-wrap">
+        <table class="data-table" id="scoreTable">
+          <thead>
+            <tr>
+              <th>跑法</th>
+              <th>微批 / 行结构</th>
+              <th>实算 QK 分数元素</th>
+              <th>掩码后保留分数对</th>
+              <th>被掩码元素</th>
+              <th>相对“补齐到上限”</th>
+            </tr>
+          </thead>
+          <tbody id="scoreTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. 单步更新一致性核对（同一初始权重 · 整组只更新一次）</h2>
+      <div class="table-wrap">
+        <table class="data-table" id="equivTable">
+          <thead>
+            <tr><th>核对指标</th><th>拼接组批 vs 逐篇参照</th><th>补齐基线 vs 逐篇参照</th><th>说明</th></tr>
+          </thead>
+          <tbody id="equivTbody"></tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>跑法</th><th>损失（实际预测词元全局平均交叉熵）</th><th>预测词元数</th><th>预测层梯度范数 ‖gW‖</th></tr></thead>
+          <tbody id="lossTbody"></tbody>
+        </table>
+      </div>
+      <details class="tech-details">
+        <summary>模型与训练口径（实现细节）</summary>
+        <div id="archBox"></div>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>5. 拼接边界自测结果</h2>
+      <div id="boundaryBox"></div>
+    </section>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>启动：<code>docker compose up --build</code> 后打开 <a href="http://localhost:8000/">http://localhost:8000/</a> ；
+      本地自测：<code>.venv/bin/pytest -q tests/</code> 或 <code>python scripts/demo.py</code>。</p>
+    <p class="muted">实现：<code>packlab/</code>（tokens / packing / core / web）· 测试：<code>tests/test_packlab.py</code> · 报告：<code>README.md</code></p>
+  </div>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
